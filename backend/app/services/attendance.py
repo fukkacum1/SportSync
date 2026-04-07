@@ -2,9 +2,19 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+
+from app.db.models.user import User
+from app.services.access import (
+    ensure_user_can_manage_club,
+    ensure_user_can_read_club,
+    get_readable_club_ids,
+)
+from app.db.models.direction import Direction
+from app.db.models.branch import Branch
 from app.db.models.attendance_record import AttendanceRecord, AttendanceStatus
 from app.db.models.athlete import Athlete
 from app.db.models.athlete_group_assignment import AthleteGroupAssignment
+from app.db.models.group import Group
 from app.db.models.staff_membership import StaffMembership
 from app.db.models.training_session import TrainingSession, TrainingSessionStatus
 from app.schemas.attendance import (
@@ -13,7 +23,9 @@ from app.schemas.attendance import (
     AttendanceRecordUpdate,
     AttendanceStatusRu,
     TrainingSessionRead,
+    TrainingSessionStatusUpdate,
 )
+
 
 
 TRAINING_SESSION_STATUS_LABELS = {
@@ -68,6 +80,8 @@ def _serialize_training_session(session: TrainingSession) -> TrainingSessionRead
     )
 
 
+
+
 def _serialize_attendance_record(record: AttendanceRecord) -> AttendanceRecordRead:
     athlete_full_name = record.athlete.full_name if record.athlete is not None else None
 
@@ -101,6 +115,12 @@ def _serialize_attendance_record(record: AttendanceRecord) -> AttendanceRecordRe
     )
 
 
+def _get_training_session_club_id(session: TrainingSession) -> int | None:
+    if session.group is None or session.group.direction is None or session.group.direction.branch is None:
+        return None
+    return session.group.direction.branch.club_id
+
+
 async def _get_training_session_or_raise(
     db: AsyncSession,
     session_id: int,
@@ -108,7 +128,27 @@ async def _get_training_session_or_raise(
     result = await db.execute(
         select(TrainingSession)
         .options(
-            selectinload(TrainingSession.group),
+            selectinload(TrainingSession.group)
+            .selectinload(Group.direction)
+            .selectinload(Direction.branch),
+            selectinload(TrainingSession.hall),
+            selectinload(TrainingSession.conducted_by_staff_membership).selectinload(StaffMembership.user),
+            selectinload(TrainingSession.attendance_records),
+        )
+        .where(TrainingSession.id == session_id)
+    )
+    session = result.scalar_one_or_none()
+    if session is None:
+        raise ValueError("Занятие не найдено")
+    return session
+
+
+
+    result = await db.execute(
+        select(TrainingSession)
+        .options(
+            selectinload(TrainingSession.group)
+            .selectinload(Direction.branch),
             selectinload(TrainingSession.hall),
             selectinload(TrainingSession.conducted_by_staff_membership).selectinload(StaffMembership.user),
             selectinload(TrainingSession.attendance_records),
@@ -128,7 +168,10 @@ async def _get_attendance_record_or_raise(
     result = await db.execute(
         select(AttendanceRecord)
         .options(
-            selectinload(AttendanceRecord.training_session),
+            selectinload(AttendanceRecord.training_session)
+            .selectinload(TrainingSession.group)
+            .selectinload(Group.direction)
+            .selectinload(Direction.branch),
             selectinload(AttendanceRecord.athlete),
             selectinload(AttendanceRecord.marked_by_staff_membership).selectinload(StaffMembership.user),
         )
@@ -193,25 +236,53 @@ async def _ensure_athlete_assigned_to_session_group(
 
 async def list_training_sessions(
     db: AsyncSession,
+    current_user: User,
     group_id: int | None = None,
     status: TrainingSessionStatus | None = None,
     session_date_from=None,
     session_date_to=None,
     active_only: bool = True,
 ) -> list[TrainingSessionRead]:
+    from app.db.models.branch import Branch
+    from app.db.models.direction import Direction
+    from app.db.models.group import Group
+
+    readable_club_ids = get_readable_club_ids(current_user)
+    if not readable_club_ids:
+        return []
+
     stmt = (
         select(TrainingSession)
+        .join(TrainingSession.group)
+        .join(Group.direction)
+        .join(Direction.branch)
         .options(
-            selectinload(TrainingSession.group),
+            selectinload(TrainingSession.group).selectinload(Group.direction).selectinload(Direction.branch),
             selectinload(TrainingSession.hall),
             selectinload(TrainingSession.conducted_by_staff_membership).selectinload(StaffMembership.user),
             selectinload(TrainingSession.attendance_records),
         )
+        .where(Branch.club_id.in_(readable_club_ids))
         .order_by(TrainingSession.session_date.desc(), TrainingSession.start_time.desc())
     )
 
     if group_id is not None:
+        group_result = await db.execute(
+            select(Group)
+            .options(selectinload(Group.direction).selectinload(Direction.branch))
+            .where(Group.id == group_id)
+        )
+        group = group_result.scalar_one_or_none()
+        if group is None:
+            raise ValueError("Группа не найдена")
+
+        club_id = group.direction.branch.club_id if group.direction and group.direction.branch else None
+        if club_id is None:
+            raise ValueError("Не удалось определить клуб группы")
+
+        ensure_user_can_read_club(current_user, club_id)
         stmt = stmt.where(TrainingSession.group_id == group_id)
+
     if status is not None:
         stmt = stmt.where(TrainingSession.status == status)
     if session_date_from is not None:
@@ -226,20 +297,72 @@ async def list_training_sessions(
     return [_serialize_training_session(session) for session in sessions]
 
 
+
 async def get_training_session_by_id(
     db: AsyncSession,
+    current_user: User,
     session_id: int,
 ) -> TrainingSessionRead:
     session = await _get_training_session_or_raise(db=db, session_id=session_id)
+    club_id = _get_training_session_club_id(session)
+    if club_id is None:
+        raise ValueError("Не удалось определить клуб занятия")
+
+    ensure_user_can_read_club(current_user, club_id)
+    return _serialize_training_session(session)
+
+async def update_training_session_status(
+    db: AsyncSession,
+    current_user: User,
+    session_id: int,
+    data: TrainingSessionStatusUpdate,
+) -> TrainingSessionRead:
+    session = await _get_training_session_or_raise(db=db, session_id=session_id)
+
+    club_id = _get_training_session_club_id(session)
+    if club_id is None:
+        raise ValueError("Не удалось определить клуб занятия")
+
+    # Здесь оставляем доступ для coach тоже, потому что ему нужно закрывать занятие
+    ensure_user_can_read_club(current_user, club_id)
+
+    if data.status == TrainingSessionStatus.PLANNED:
+        if not session.is_active:
+            raise ValueError("Нельзя вернуть в работу неактивное занятие")
+        session.status = TrainingSessionStatus.PLANNED
+
+    elif data.status == TrainingSessionStatus.COMPLETED:
+        session.status = TrainingSessionStatus.COMPLETED
+
+    elif data.status == TrainingSessionStatus.CANCELED:
+        session.status = TrainingSessionStatus.CANCELED
+
+    else:
+        raise ValueError("Некорректный статус занятия")
+
+    await db.commit()
+    await db.refresh(session)
+
+    session = await _get_training_session_or_raise(db=db, session_id=session.id)
     return _serialize_training_session(session)
 
 
 async def create_attendance_record(
     db: AsyncSession,
+    current_user: User,
     data: AttendanceRecordCreate,
 ) -> AttendanceRecordRead:
     session = await _get_training_session_or_raise(db=db, session_id=data.training_session_id)
-    await _get_athlete_or_raise(db=db, athlete_id=data.athlete_id)
+    athlete = await _get_athlete_or_raise(db=db, athlete_id=data.athlete_id)
+
+    club_id = _get_training_session_club_id(session)
+    if club_id is None:
+        raise ValueError("Не удалось определить клуб занятия")
+
+    ensure_user_can_read_club(current_user, club_id)
+
+    if athlete.club_id != club_id:
+        raise ValueError("Спортсмен и занятие должны относиться к одному клубу")
 
     if session.status == TrainingSessionStatus.CANCELED:
         raise ValueError("Нельзя отмечать посещаемость для отменённого занятия")
@@ -252,10 +375,12 @@ async def create_attendance_record(
     )
 
     if data.marked_by_staff_membership_id is not None:
-        await _get_staff_membership_or_raise(
+        membership = await _get_staff_membership_or_raise(
             db=db,
             staff_membership_id=data.marked_by_staff_membership_id,
         )
+        if membership.club_id != club_id:
+            raise ValueError("Сотрудник, отмечающий посещаемость, должен относиться к тому же клубу")
 
     existing_result = await db.execute(
         select(AttendanceRecord).where(
@@ -280,21 +405,34 @@ async def create_attendance_record(
     return _serialize_attendance_record(record)
 
 
+
 async def update_attendance_record(
     db: AsyncSession,
+    current_user: User,
     record_id: int,
     data: AttendanceRecordUpdate,
 ) -> AttendanceRecordRead:
     record = await _get_attendance_record_or_raise(db=db, record_id=record_id)
 
-    if record.training_session is not None and record.training_session.status == TrainingSessionStatus.CANCELED:
+    if record.training_session is None:
+        raise ValueError("Не удалось определить занятие записи посещаемости")
+
+    club_id = _get_training_session_club_id(record.training_session)
+    if club_id is None:
+        raise ValueError("Не удалось определить клуб записи посещаемости")
+
+    ensure_user_can_manage_club(current_user, club_id)
+
+    if record.training_session.status == TrainingSessionStatus.CANCELED:
         raise ValueError("Нельзя менять посещаемость у отменённого занятия")
 
     if data.marked_by_staff_membership_id is not None:
-        await _get_staff_membership_or_raise(
+        membership = await _get_staff_membership_or_raise(
             db=db,
             staff_membership_id=data.marked_by_staff_membership_id,
         )
+        if membership.club_id != club_id:
+            raise ValueError("Сотрудник, отмечающий посещаемость, должен относиться к тому же клубу")
         record.marked_by_staff_membership_id = data.marked_by_staff_membership_id
 
     record.status = ATTENDANCE_STATUS_RU_TO_DB[data.status]
@@ -306,43 +444,91 @@ async def update_attendance_record(
     return _serialize_attendance_record(record)
 
 
+
 async def get_attendance_record_by_id(
     db: AsyncSession,
+    current_user: User,
     record_id: int,
 ) -> AttendanceRecordRead:
     record = await _get_attendance_record_or_raise(db=db, record_id=record_id)
+
+    if record.training_session is None:
+        raise ValueError("Не удалось определить занятие записи посещаемости")
+
+    club_id = _get_training_session_club_id(record.training_session)
+    if club_id is None:
+        raise ValueError("Не удалось определить клуб записи посещаемости")
+
+    ensure_user_can_read_club(current_user, club_id)
     return _serialize_attendance_record(record)
+
 
 
 async def list_attendance_records(
     db: AsyncSession,
+    current_user: User,
     training_session_id: int | None = None,
     athlete_id: int | None = None,
     group_id: int | None = None,
     active_only: bool = True,
 ) -> list[AttendanceRecordRead]:
+    from app.db.models.branch import Branch
+    from app.db.models.direction import Direction
+    from app.db.models.group import Group
+
+    readable_club_ids = get_readable_club_ids(current_user)
+    if not readable_club_ids:
+        return []
+
     stmt = (
         select(AttendanceRecord)
+        .join(AttendanceRecord.training_session)
+        .join(TrainingSession.group)
+        .join(Group.direction)
+        .join(Direction.branch)
         .options(
             selectinload(AttendanceRecord.training_session),
             selectinload(AttendanceRecord.athlete),
             selectinload(AttendanceRecord.marked_by_staff_membership).selectinload(StaffMembership.user),
         )
+        .where(Branch.club_id.in_(readable_club_ids))
         .order_by(AttendanceRecord.created_at.desc())
     )
 
     if training_session_id is not None:
+        session = await _get_training_session_or_raise(db=db, session_id=training_session_id)
+        club_id = _get_training_session_club_id(session)
+        if club_id is None:
+            raise ValueError("Не удалось определить клуб занятия")
+        ensure_user_can_read_club(current_user, club_id)
         stmt = stmt.where(AttendanceRecord.training_session_id == training_session_id)
+
     if athlete_id is not None:
+        athlete = await _get_athlete_or_raise(db=db, athlete_id=athlete_id)
+        ensure_user_can_read_club(current_user, athlete.club_id)
         stmt = stmt.where(AttendanceRecord.athlete_id == athlete_id)
+
     if group_id is not None:
-        stmt = stmt.join(
-            TrainingSession,
-            TrainingSession.id == AttendanceRecord.training_session_id,
-        ).where(TrainingSession.group_id == group_id)
+        group_result = await db.execute(
+            select(Group)
+            .options(selectinload(Group.direction).selectinload(Direction.branch))
+            .where(Group.id == group_id)
+        )
+        group = group_result.scalar_one_or_none()
+        if group is None:
+            raise ValueError("Группа не найдена")
+
+        club_id = group.direction.branch.club_id if group.direction and group.direction.branch else None
+        if club_id is None:
+            raise ValueError("Не удалось определить клуб группы")
+        ensure_user_can_read_club(current_user, club_id)
+
+        stmt = stmt.where(TrainingSession.group_id == group_id)
+
     if active_only:
         stmt = stmt.where(AttendanceRecord.is_active.is_(True))
 
     result = await db.execute(stmt)
     records = result.scalars().all()
     return [_serialize_attendance_record(record) for record in records]
+
